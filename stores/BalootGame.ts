@@ -103,28 +103,16 @@ export const useMyBalootGameStore = defineStore("myBalootGameStore", () => {
 
       const hasTournamentParams = table_id != null || tour_id != null;
       if (hasTournamentParams) {
-        if (!table_id || !tour_id) {
+        const tournamentId = tour_id?.trim() ?? "";
+        const tournamentTableId = table_id?.trim() ?? "";
+        if (!tournamentId || !tournamentTableId) {
           console.warn("Missing required tournament route params", {
             table_id,
             tour_id,
           });
           return null;
         }
-        const tournamentId = Number(tour_id);
-        const tournamentTableId = Number(table_id);
-        if (
-          !Number.isInteger(tournamentId) ||
-          !Number.isInteger(tournamentTableId) ||
-          tournamentId <= 0 ||
-          tournamentTableId <= 0
-        ) {
-          console.warn("Invalid tournament route params", {
-            table_id,
-            tour_id,
-          });
-          return null;
-        }
-        // tournament table
+        // tournament table (GUID or other string ids — do not coerce to int)
         const { hasData, game } = await gameConnection.joinTournamentTableGroup(
           tournamentId,
           tournamentTableId,

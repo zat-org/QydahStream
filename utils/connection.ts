@@ -325,8 +325,8 @@ export class GameConnection {
   }
 
   async joinTournamentTableGroup(
-    tourId: number,
-    tableId: number,
+    tourId: string,
+    tableId: string,
   ): Promise<{ hasData: boolean; game: string }> {
     try {
       console.log("Joining tournament table group:", { tourId, tableId });
