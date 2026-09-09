@@ -132,14 +132,36 @@ export const useMyBalootGameStore = defineStore("myBalootGameStore", () => {
       }
 
       if (gameData) {
-        const parsedGame = JSON.parse(gameData) as GameI;
-        parsedGame.gameData = sakkaIsMashdoda(parsedGame.gameData) as GameDataI;
+        const parsed = JSON.parse(gameData) as GameI | GameDataI;
+
+        // Tournament hub returns bare GameDataI; board returns GameI wrapper
+        const isBareGameData =
+          hasTournamentParams &&
+          parsed != null &&
+          typeof parsed === "object" &&
+          "sakkas" in parsed &&
+          !("gameData" in parsed);
+
+        const parsedGame: GameI = isBareGameData
+          ? {
+              gameData: sakkaIsMashdoda(parsed as GameDataI) as GameDataI,
+              boardSettings: boardSettings.value,
+            }
+          : {
+              ...(parsed as GameI),
+              gameData: sakkaIsMashdoda((parsed as GameI).gameData) as GameDataI,
+            };
+
         void pushLog({
           type: "join",
           level: "info",
           message: "Joined baloot board group",
           game: "baloot",
-          payload: { hasData: true, gameId: parsedGame.gameData?.id },
+          payload: {
+            hasData: true,
+            gameId: parsedGame.gameData?.id,
+            tournamentBareGame: isBareGameData,
+          },
         });
         return parsedGame;
       }
@@ -411,7 +433,7 @@ export const useMyBalootGameStore = defineStore("myBalootGameStore", () => {
   };
 
   const sakkaIsMashdoda = (game: GameDataI): GameDataI => {
-    if (game.sakkas && game.sakkas.length <= 0) return game;
+    if (!game?.sakkas || game.sakkas.length <= 0) return game;
     const lastSakka = game.sakkas[game.sakkas.length - 1];
     if (lastSakka.isMashdoda) {
       const dummy_moshtra = lastSakka.moshtaras.find((m) => m.id === 0);
