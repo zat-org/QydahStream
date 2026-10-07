@@ -109,13 +109,33 @@ export const useMyBalootGameStore = defineStore("myBalootGameStore", () => {
     return ctx?.ended === true || ctx?.sakkaended === true;
   };
 
-  /** Dequeue: commit latest hub snapshot and clear end-flow machine flags. */
+  /** Prevent subscribe → UPDATE_* → subscribe loops while dequeuing. */
+  let applyingQueuedGame = false;
+
+  /**
+   * Dequeue: commit latest hub snapshot.
+   * Only clear machine end flags when they are still true (avoids re-entry loop on score.intro).
+   */
   const applyQueuedGame = () => {
-    if (!newGame.value) return;
-    game.value = newGame.value;
-    newGameFlag.value = false;
-    gameService.send({ type: "UPDATE_CONTEXT", ended: false });
-    gameService.send({ type: "UPDATE_ENDSAKKA", sakkaended: false });
+    if (!newGame.value || applyingQueuedGame) return;
+    applyingQueuedGame = true;
+    try {
+      game.value = newGame.value;
+      newGameFlag.value = false;
+
+      const ctx = snapshot.value.context as {
+        ended?: boolean;
+        sakkaended?: boolean;
+      };
+      if (ctx?.ended === true) {
+        gameService.send({ type: "UPDATE_CONTEXT", ended: false });
+      }
+      if (ctx?.sakkaended === true) {
+        gameService.send({ type: "UPDATE_ENDSAKKA", sakkaended: false });
+      }
+    } finally {
+      applyingQueuedGame = false;
+    }
   };
 
   /**
