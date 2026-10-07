@@ -71,6 +71,8 @@ export const useMyHandGameStore = defineStore("myHandGameStore", () => {
   });
 
   const gameEnd = ref(false);
+  /** True while a newer hub snapshot is waiting until the stream returns to score.intro */
+  const newGameFlag = ref(false);
   const statics = ref<IStatics>();
   const game = ref<HandGameDataI>()!;
   const newGame = ref<HandGameDataI>()!;
@@ -84,26 +86,86 @@ export const useMyHandGameStore = defineStore("myHandGameStore", () => {
   const gameService = interpret(gameMachine).start();
   const snapshot = ref(gameService.getSnapshot());
 
+  /** End-of-match flow still playing — do not overwrite `game` with a queued snapshot. */
+  const isFlowBusy = (state = snapshot.value) => {
+    if (
+      state.matches("detail") ||
+      state.matches("statics") ||
+      state.matches("winner") ||
+      state.matches("score.outro")
+    ) {
+      return true;
+    }
+    const ctx = state.context as { ended?: boolean; sakkaended?: boolean };
+    return ctx?.ended === true || ctx?.sakkaended === true;
+  };
+
+  /** Prevent subscribe → UPDATE_* → subscribe loops while dequeuing. */
+  let applyingQueuedGame = false;
+
+  /**
+   * Dequeue: commit latest hub snapshot.
+   * Only clear machine end flags when they are still true (avoids re-entry loop on score.intro).
+   */
+  const applyQueuedGame = () => {
+    if (!newGame.value || applyingQueuedGame) return;
+    applyingQueuedGame = true;
+    try {
+      game.value = newGame.value;
+      newGameFlag.value = false;
+
+      const ctx = snapshot.value.context as {
+        ended?: boolean;
+        sakkaended?: boolean;
+      };
+      if (ctx?.ended === true) {
+        gameService.send({ type: "UPDATE_CONTEXT", ended: false });
+      }
+      if (ctx?.sakkaended === true) {
+        gameService.send({ type: "UPDATE_ENDSAKKA", sakkaended: false });
+      }
+    } finally {
+      applyingQueuedGame = false;
+    }
+  };
+
+  /**
+   * Queue size 1: always keep latest in `newGame`.
+   * Apply only when idle on score.intro / score.main; otherwise wait for score.intro.
+   */
+  const enqueueOrApplyNewGame = () => {
+    if (!newGame.value) return;
+    if (isFlowBusy()) {
+      newGameFlag.value = true;
+      return;
+    }
+    if (
+      snapshot.value.matches("score.intro") ||
+      snapshot.value.matches("score.main")
+    ) {
+      applyQueuedGame();
+      return;
+    }
+    newGameFlag.value = true;
+  };
+
+  const markPendingNewGameFromEvents = () => {
+    if (events.includes("GameStarted")) {
+      newGameFlag.value = true;
+    }
+  };
+
   // State machine subscription with debugging
   gameService.subscribe((state) => {
     snapshot.value = state;
-    // if (state.matches("detail.outro") && gameEnd.value) {
-    //   game.value = newGame.value;
-    //   console.log(winnerTeam.value);
-    //   if (winnerTeam.value !== null) {
-    //     let showWinner = winnerTeam.value?.players.every((p) => {
-    //       return p.imageUrl != null;
-    //     });
-    //     console.log(showWinner);
-    //     gameService.send({ type: "UPDATE_CONTEXT", ended: showWinner });
-    //   }
-    //   gameEnd.value = false;
-    // }
+
+    // Dequeue when the current show finishes and we return to score.
     if (state.matches("score.intro")) {
       if (!newGame.value) return;
-      game.value = newGame.value;
+      applyQueuedGame();
     }
-    if (state.matches("detail.intro" )) {
+    // Same match only — do not pull a queued different game into detail.
+    if (state.matches("detail.intro")) {
       if (!game.value || !newGame.value) return;
       if (game.value.id == newGame.value.id) {
         game.value = newGame.value;
@@ -111,8 +173,7 @@ export const useMyHandGameStore = defineStore("myHandGameStore", () => {
     }
   });
   const resetState = () => {
-    // newGameFlag.value = false;
-    // sakka_ended.value = false;
+    // Do not clear newGameFlag — pending queue must survive hub messages mid-flow.
     gameEnd.value = false;
   };
 
@@ -215,9 +276,12 @@ export const useMyHandGameStore = defineStore("myHandGameStore", () => {
       handelScoreMain();
     }
     if (snapshot.value.matches("detail")) {
-        handelDetailMain();      
+      handelDetailMain();
     }
-    
+    if (snapshot.value.matches("winner") || snapshot.value.matches("statics")) {
+      // Mid end-flow: park new match in queue; keep showing current `game`.
+      markPendingNewGameFromEvents();
+    }
   };
   // Event listeners are now handled by the GameConnection class
 
@@ -395,8 +459,8 @@ export const useMyHandGameStore = defineStore("myHandGameStore", () => {
       handelScoreDecreased();
     }
     if (events.includes("GameStarted")) {
-      console.log(snapshot.value.matches("score.main"))
-      if (snapshot.value.matches("score.main") || snapshot.value.matches("score.intro")) handelGameStarted();
+      // Idle score → apply now; score.outro / ended flags → queue until score.intro
+      enqueueOrApplyNewGame();
     }
     if (events.includes("GameEnded") && events.includes("ScoreIncreased")) {
       handelGameEndedAndScoreIncrease();
@@ -404,29 +468,35 @@ export const useMyHandGameStore = defineStore("myHandGameStore", () => {
   };
 
   const handelDetailMain = () => {
+    // Mid end-flow: park new match; keep ended match on screen for detail → winner.
+    markPendingNewGameFromEvents();
+
     if (events.includes("NamesChanged") && events.length == 1) {
       handelNamesChanged();
     }
     if (events.includes("ScoreIncreased") && events.length == 1) {
+      if (newGameFlag.value && game.value?.id !== newGame.value?.id) return;
       handelDetailScoreIncreased();
     }
     if (events.includes("ScoreDecreased")) {
       console.log("ScoreDecreased", "in detail");
+      if (newGameFlag.value && game.value?.id !== newGame.value?.id) return;
       handelScoreDecreased();
     }
 
-    if (events.includes("GameStarted") && events.includes("NamesChanged")) {
-      console.log("GameStarted", "in detail");
-      // handelGameStarted();
-    }
     if (events.includes("GameEnded")) {
       console.log("GameEnded", "in detail");
+      // Do not replace ended match with a queued different game.
+      if (newGameFlag.value && game.value?.id !== newGame.value?.id) return;
       handelGameEnded();
     }
   };
 
   const handelNamesChanged = () => {
     if (!game.value || !newGame.value) return;
+    // Don't paint a queued new match onto the screen still showing the previous flow.
+    if (isFlowBusy() && game.value.id !== newGame.value.id) return;
+    if (newGameFlag.value && game.value.id !== newGame.value.id) return;
     if (game.value.id == newGame.value.id) {
       Object.assign(game.value, newGame.value);
     }
@@ -451,6 +521,8 @@ export const useMyHandGameStore = defineStore("myHandGameStore", () => {
     // gameService.send({ type: "TO_OUTRO" });
 
     if (!game.value || !newGame.value) return;
+    // Same match only while a different game is queued.
+    if (newGameFlag.value && game.value.id !== newGame.value.id) return;
     Object.assign(game.value, newGame.value);
     if (winnerTeam.value !== null) {
       let showWinner = winnerTeam.value?.players.every((p) => {
@@ -462,11 +534,6 @@ export const useMyHandGameStore = defineStore("myHandGameStore", () => {
         ended: !!(showWinner && winnerOverlayEnabled.value),
       });
     }
-  };
-
-  const handelGameStarted = () => {
-    if (!game.value || !newGame.value) return;
-    Object.assign(game.value, newGame.value);
   };
 
   // to show  winner
