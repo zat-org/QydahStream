@@ -67,6 +67,7 @@ export const useMyBalootGameStore = defineStore("myBalootGameStore", () => {
   });
 
   const sakka_ended = ref(false);
+  /** True while a newer hub snapshot is waiting until the stream returns to score.intro */
   const newGameFlag = ref(false);
 
   const statics = ref<IStatics>();
@@ -76,6 +77,17 @@ export const useMyBalootGameStore = defineStore("myBalootGameStore", () => {
 
   let events: BalootGameEvent[] = [];
 
+  const NEW_GAME_BUNDLE: BalootGameEvent[] = [
+    "GameStarted",
+    "NamesChanged",
+    "MaxSakkaCountChanged",
+    "IsCurrentSakkaMashdodaChanged",
+    "SakkaStarted",
+  ];
+
+  const isNewGameBundle = (evs: BalootGameEvent[]) =>
+    NEW_GAME_BUNDLE.every((e) => evs.includes(e));
+
   const resolveLogGameId = () =>
     newGame.value?.id || game.value?.id || undefined;
 
@@ -83,12 +95,56 @@ export const useMyBalootGameStore = defineStore("myBalootGameStore", () => {
   const gameService = interpret(gameMachine).start();
   const snapshot = ref(gameService.getSnapshot());
 
+  /** End-of-match / sakka flow still playing — do not overwrite `game` with a queued snapshot. */
+  const isFlowBusy = (state = snapshot.value) => {
+    if (
+      state.matches("detail") ||
+      state.matches("statics") ||
+      state.matches("winner") ||
+      state.matches("score.outro")
+    ) {
+      return true;
+    }
+    const ctx = state.context as { ended?: boolean; sakkaended?: boolean };
+    return ctx?.ended === true || ctx?.sakkaended === true;
+  };
+
+  /** Dequeue: commit latest hub snapshot and clear end-flow machine flags. */
+  const applyQueuedGame = () => {
+    if (!newGame.value) return;
+    game.value = newGame.value;
+    newGameFlag.value = false;
+    gameService.send({ type: "UPDATE_CONTEXT", ended: false });
+    gameService.send({ type: "UPDATE_ENDSAKKA", sakkaended: false });
+  };
+
+  /**
+   * Queue size 1: always keep latest in `newGame`.
+   * Apply only when idle on score.intro / score.main; otherwise wait for score.intro.
+   */
+  const enqueueOrApplyNewGame = () => {
+    if (!newGame.value) return;
+    if (isFlowBusy()) {
+      newGameFlag.value = true;
+      return;
+    }
+    if (
+      snapshot.value.matches("score.intro") ||
+      snapshot.value.matches("score.main")
+    ) {
+      applyQueuedGame();
+      return;
+    }
+    newGameFlag.value = true;
+  };
+
   gameService.subscribe((state) => {
     snapshot.value = state;
 
+    // Dequeue when the current show finishes and we return to score.
     if (state.matches("score.intro")) {
       if (!newGame.value) return;
-      game.value = newGame.value;
+      applyQueuedGame();
     }
   });
 
@@ -282,7 +338,7 @@ export const useMyBalootGameStore = defineStore("myBalootGameStore", () => {
   }
 
   const resetState = () => {
-    newGameFlag.value = false;
+    // Do not clear newGameFlag here — pending queue must survive hub messages mid-flow.
     sakka_ended.value = false;
   };
 
@@ -308,39 +364,37 @@ export const useMyBalootGameStore = defineStore("myBalootGameStore", () => {
   };
   const handleSpecialEvents = () => {
     if (events.includes("SakkaEnded")) {
-      game.value = newGame.value;
+      // Keep ended sakka on `game` so detail/statics can finish; do not steal with a queued new match.
+      if (!isNewGameBundle(events) && !events.includes("GameStarted")) {
+        game.value = newGame.value;
+      }
       handelSakkaEnded();
     }
 
-    // New game / new sakka while idle on score: always sync store (no TO_OUTRO).
-    const newGameBundle: BalootGameEvent[] = [
-      "GameStarted",
-      "NamesChanged",
-      "MaxSakkaCountChanged",
-      "IsCurrentSakkaMashdodaChanged",
-      "SakkaStarted",
-    ];
-    const isNewGameBundle = newGameBundle.every((e) => events.includes(e));
     const isSakkaStartOnly =
       events.includes("SakkaStarted") &&
       !events.includes("ScoreIncreased") &&
       !events.includes("SakkaEnded");
 
-    if (
-      newGame.value &&
-      snapshot.value.matches("score") &&
-      (isNewGameBundle || isSakkaStartOnly)
-    ) {
-      game.value = newGame.value;
+    // New game / next sakka: queue while end-flow is busy; apply only when idle on score.
+    if (isNewGameBundle(events) || events.includes("GameStarted")) {
+      enqueueOrApplyNewGame();
+    } else if (isSakkaStartOnly) {
+      enqueueOrApplyNewGame();
     } else if (events.includes("SakkaStarted")) {
       console.log("Sakka started");
     }
 
     if (events.includes("GameEnded")) {
-      game.value = newGame.value;
+      // End-flow snapshot for winner — never skip for a pending new game in this message.
+      if (!isNewGameBundle(events) && !events.includes("GameStarted")) {
+        game.value = newGame.value;
+      }
       handelGameEnded();
     }
     if (events.includes("NamesChanged") && events.length == 1) {
+      // Don't paint new-match names onto the screen still showing the previous end flow.
+      if (isFlowBusy() || newGameFlag.value) return;
       if (!game.value || !newGame.value) return;
       game.value.themName = newGame.value.themName;
       game.value.usName = newGame.value.usName;
@@ -460,47 +514,51 @@ export const useMyBalootGameStore = defineStore("myBalootGameStore", () => {
     return game;
   };
 
-  const handelDetail = () => {
-    if (
-      events.includes("GameStarted") ||
-      events.includes("SakkaEnded") ||
-      events.includes("SakkaStarted")
-    ) {
+  const markPendingNewGameFromEvents = () => {
+    if (events.includes("GameStarted") || isNewGameBundle(events)) {
+      newGameFlag.value = true;
     }
+  };
+
+  const handelDetail = () => {
+    // Mid end-flow: park new match in queue; keep showing current `game`.
+    markPendingNewGameFromEvents();
     if (events.includes("ScoreDecreased") && newGame.value?.winner == null) {
       if (!game.value || !newGame.value) return;
+      if (newGameFlag.value || isNewGameBundle(events)) return;
       gameService.send({ type: "UPDATE_CONTEXT", ended: null });
       game.value.sakkas = newGame.value.sakkas;
     }
     if (events.includes("ScoreIncreased") && newGame.value?.winner == null) {
       if (!game.value || !newGame.value) return;
+      if (newGameFlag.value || isNewGameBundle(events)) return;
       game.value.sakkas = newGame.value.sakkas;
     }
   };
-  const handelWinner = () => {};
-  const handelStatics = () => {};
+  const handelWinner = () => {
+    markPendingNewGameFromEvents();
+  };
+  const handelStatics = () => {
+    markPendingNewGameFromEvents();
+  };
 
   const handelScore = (opts: { allowFlowTransitions?: boolean } = {}) => {
     const allowFlow = opts.allowFlowTransitions !== false;
 
     if (events.includes("NamesChanged") && events.length == 1) {
+      if (isFlowBusy() || newGameFlag.value) return;
       if (!game.value || !newGame.value) return;
       game.value.themName = newGame.value.themName;
       game.value.usName = newGame.value.usName;
       game.value.themPlayers = newGame.value.themPlayers;
       game.value.usPlayers = newGame.value.usPlayers;
     }
-    const eventsToCheck: BalootGameEvent[] = [
-      "GameStarted",
-      "NamesChanged",
-      "MaxSakkaCountChanged",
-      "IsCurrentSakkaMashdodaChanged",
-      "SakkaStarted",
-    ];
-    if (eventsToCheck.every((event) => events.includes(event))) {
-      game.value = newGame.value;
-    }
-    if (events.includes("IsCurrentSakkaMashdodaChanged")) {
+    if (isNewGameBundle(events) || events.includes("GameStarted")) {
+      enqueueOrApplyNewGame();
+    } else if (
+      events.includes("IsCurrentSakkaMashdodaChanged") &&
+      !isFlowBusy()
+    ) {
       game.value = newGame.value;
     }
 
@@ -526,6 +584,7 @@ export const useMyBalootGameStore = defineStore("myBalootGameStore", () => {
 
     if (events.includes("ScoreUpdated") || events.includes("ScoreDecreased")) {
       if (!game.value || !newGame.value) return;
+      if (newGameFlag.value && isNewGameBundle(events)) return;
       game.value.sakkas = newGame.value.sakkas;
     }
     const contimuefrombackEvents: BalootGameEvent[] = [
