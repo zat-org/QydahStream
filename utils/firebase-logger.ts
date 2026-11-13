@@ -428,6 +428,40 @@ export async function fetchRecentLogs(limit = 400): Promise<
 }
 
 /**
+ * One-shot fetch for a time window (newest first).
+ * Used by /log day filter — still capped by `limit` (Firebase limitToLast).
+ */
+export async function fetchLogsInRange(
+  startMs: number,
+  endMs: number,
+  limit = 3000,
+): Promise<Array<DebugLogEntry & { id: string }>> {
+  if (!import.meta.client) return [];
+  if (!isFirebaseConfigured()) return [];
+
+  const { get, query, limitToLast, orderByChild, startAt, endAt } =
+    await import("firebase/database");
+
+  try {
+    const ready = await ensureFirebase();
+    if (!ready) return [];
+
+    const q = query(
+      dbRef(ready.db, RTDB_PATH),
+      orderByChild("t"),
+      startAt(startMs),
+      endAt(endMs),
+      limitToLast(limit),
+    );
+    const snap = await get(q);
+    return rowsFromSnap(snap);
+  } catch (err) {
+    console.warn("[firebase-logger] range fetch failed", err);
+    throw err instanceof Error ? err : new Error("Failed to fetch logs for day");
+  }
+}
+
+/**
  * Live RTDB subscription for /log — updates whenever debug_logs change.
  * Returns an unsubscribe function (safe to call multiple times).
  */

@@ -82,6 +82,22 @@
             <option value="names">names</option>
             <option value="game_event">game_event</option>
           </select>
+          <label class="flex items-center gap-1.5 text-[11px] text-zinc-400">
+            day
+            <input
+              v-model="filterDay"
+              type="date"
+              class="rounded border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-200"
+            />
+          </label>
+          <button
+            v-if="filterDay"
+            type="button"
+            class="rounded bg-zinc-800 px-2 py-1.5 text-[11px] text-zinc-400 hover:bg-zinc-700"
+            @click="filterDay = ''"
+          >
+            clear day
+          </button>
           <input
             v-model="filterGameId"
             type="search"
@@ -112,7 +128,15 @@
             :disabled="loading"
             @click="reconnectLive"
           >
-            {{ loading ? "Connecting…" : "Reconnect" }}
+            {{
+              loading
+                ? filterDay
+                  ? "Loading…"
+                  : "Connecting…"
+                : filterDay
+                  ? "Reload day"
+                  : "Reconnect"
+            }}
           </button>
           <button
             type="button"
@@ -159,14 +183,21 @@
           </span>
           {{ groups.length }} game group(s) · {{ filtered.length }} event(s) /
           {{ rows.length }} loaded
-          <span class="text-zinc-600"> · auto-updates</span>
+          <span class="text-zinc-600">
+            · cap {{ activeLimit }}{{ filterDay ? ` · ${filterDay}` : " · newest" }}
+            {{ filterDay ? " · day query" : " · auto-updates" }}
+          </span>
         </p>
 
         <div
           v-if="filtered.length === 0"
           class="rounded-lg border border-zinc-800 bg-zinc-900/50 px-4 py-10 text-center text-sm text-zinc-500"
         >
-          No logs yet. Open a board page so events are written to Firebase.
+          {{
+            filterDay
+              ? `No logs for ${filterDay} (or day is outside the loaded cap).`
+              : "No logs yet. Open a board page so events are written to Firebase."
+          }}
         </div>
 
         <div v-else class="space-y-3">
@@ -432,6 +463,7 @@
 <script setup lang="ts">
 import {
   subscribeRecentLogs,
+  fetchLogsInRange,
   clearDebugLogs,
   formatChangeValue,
   diffFields,
@@ -446,7 +478,10 @@ import { isFirebaseConfigured } from "~/utils/firebase.client";
 const UNLOCK_KEY = "qydah:log-unlocked";
 /** Board with an event in the last 3 minutes counts as running. */
 const LIVE_WINDOW_MS = 3 * 60 * 1000;
+/** Live "newest" mode — Firebase limitToLast. Older days need the day filter. */
 const LOG_LIMIT = 400;
+/** Per-day query cap (still a hard Firebase read limit). */
+const DAY_LOG_LIMIT = 3000;
 
 type LogRow = DebugLogEntry & { id: string };
 
@@ -482,14 +517,21 @@ const filterEnv = ref("");
 const filterType = ref<"" | LogEventType>("");
 const filterTable = ref("");
 const filterGameId = ref("");
+/** Local calendar day `YYYY-MM-DD`; empty = live newest stream. */
+const filterDay = ref("");
 const hubOnly = ref(false);
 const liveOnly = ref(false);
 
 const collapsed = reactive<Record<string, boolean>>({});
 const rawOpen = reactive<Record<string, boolean>>({});
 
+const activeLimit = computed(() =>
+  filterDay.value ? DAY_LOG_LIMIT : LOG_LIMIT,
+);
+
 let stopLive: (() => void) | null = null;
 let clockTimer: ReturnType<typeof setInterval> | null = null;
+let dayLoadToken = 0;
 
 onMounted(() => {
   if (
@@ -504,6 +546,15 @@ onMounted(() => {
 onBeforeUnmount(() => {
   stopLiveSub();
   stopClock();
+});
+
+watch(filterDay, () => {
+  if (!unlocked.value) return;
+  if (filterDay.value) {
+    void loadDay(filterDay.value);
+  } else {
+    startLive();
+  }
 });
 
 const filtered = computed(() => {
@@ -721,7 +772,21 @@ function startClock() {
   }, 15_000);
 }
 
+function dayBounds(yyyyMmDd: string): { start: number; end: number } | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(yyyyMmDd.trim());
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (!y || !mo || !d) return null;
+  const start = new Date(y, mo - 1, d, 0, 0, 0, 0).getTime();
+  const end = new Date(y, mo - 1, d, 23, 59, 59, 999).getTime();
+  if (Number.isNaN(start) || Number.isNaN(end)) return null;
+  return { start, end };
+}
+
 function startLive() {
+  dayLoadToken += 1;
   stopLiveSub();
   startClock();
   loading.value = true;
@@ -758,8 +823,58 @@ function startLive() {
   );
 }
 
+async function loadDay(yyyyMmDd: string) {
+  const bounds = dayBounds(yyyyMmDd);
+  if (!bounds) {
+    loadError.value = "Invalid day.";
+    return;
+  }
+
+  const token = ++dayLoadToken;
+  stopLiveSub();
+  startClock();
+  loading.value = true;
+  loadError.value = "";
+  liveOk.value = false;
+
+  if (!isFirebaseConfigured()) {
+    loadError.value =
+      "Firebase is not configured (apiKey / projectId / appId / databaseURL).";
+    rows.value = [];
+    loading.value = false;
+    return;
+  }
+
+  try {
+    const next = await fetchLogsInRange(
+      bounds.start,
+      bounds.end,
+      DAY_LOG_LIMIT,
+    );
+    if (token !== dayLoadToken) return;
+    rows.value = next;
+    loading.value = false;
+    liveOk.value = false;
+    loadError.value =
+      next.length >= DAY_LOG_LIMIT
+        ? `Day hit cap (${DAY_LOG_LIMIT}). Oldest events that day may be missing.`
+        : "";
+  } catch (e) {
+    if (token !== dayLoadToken) return;
+    loading.value = false;
+    liveOk.value = false;
+    rows.value = [];
+    loadError.value =
+      e instanceof Error ? e.message : "Failed to load logs for that day";
+  }
+}
+
 function reconnectLive() {
-  startLive();
+  if (filterDay.value) {
+    void loadDay(filterDay.value);
+  } else {
+    startLive();
+  }
 }
 
 async function clearLogs() {
