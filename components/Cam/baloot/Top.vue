@@ -1,5 +1,5 @@
 <template>
-  <div class="flex h-[1080px] w-[1920px] flex-col justify-between overflow-hidden">
+  <CamStage>
     <div class="flex items-center justify-between overflow-visible">
       <CamPlayerSlot
         :key="`bottom-${bottom?.id}-${bottom?.url}`"
@@ -24,11 +24,11 @@
         :image-url="top?.url"
       />
     </div>
-  </div>
+  </CamStage>
 </template>
 
 <script lang="ts" setup>
-import { useCamThemeFrames } from '~/composables/useCamThemeFrames';
+import { useCamThemeFrames } from "~/composables/useCamThemeFrames";
 
 const store = useMyBalootGameStore();
 const { top, bottom, left, right } = storeToRefs(store);

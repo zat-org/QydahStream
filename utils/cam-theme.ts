@@ -4,7 +4,7 @@ import type {
   LandscapeCamSideLayout,
 } from "~/config/themes/types";
 
-/** Screen-corner keys — layout is tied to place on the 1920×1080 frame. */
+/** Screen-corner keys — layout is tied to place on the 1920×1080 design frame. */
 export const CAM_CORNER_IDS: CamCornerId[] = [
   "topLeft",
   "topRight",
@@ -21,6 +21,31 @@ export const CAM_CORNER_LABELS: Record<CamCornerId, string> = {
   bottomLeft: "Bottom left",
   bottomRight: "Bottom right",
 };
+
+/** Theme /config design space (keep editing numbers in 1080p). */
+export const CAM_DESIGN_WIDTH = 1920;
+export const CAM_DESIGN_HEIGHT = 1080;
+
+/**
+ * Live Cam render scale for OBS: browser paints at 2× (3840×2160) so photos
+ * get a larger bitmap; set OBS Browser Source to 3840×2160 and downscale the
+ * canvas to 1920×1080 with Lanczos.
+ */
+export const CAM_OBS_SCALE = 2;
+
+export const CAM_RENDER_WIDTH = CAM_DESIGN_WIDTH * CAM_OBS_SCALE;
+export const CAM_RENDER_HEIGHT = CAM_DESIGN_HEIGHT * CAM_OBS_SCALE;
+
+/** Stage box for Cam pages/components (defaults to OBS 2×). */
+export function camStageStyle(
+  scale: number = CAM_OBS_SCALE,
+): Record<string, string> {
+  return {
+    width: `${CAM_DESIGN_WIDTH * scale}px`,
+    height: `${CAM_DESIGN_HEIGHT * scale}px`,
+    "--cam-scale": String(scale),
+  };
+}
 
 export const CAM_SIDE_DEFAULTS = {
   wrapWidthPx: 140,
@@ -169,24 +194,29 @@ export function normalizeCamConfig(
 export function resolveCamSide(
   side: LandscapeCamSideLayout | null | undefined,
   frameSrcFallback: string,
+  scale: number = CAM_OBS_SCALE,
 ): ResolvedCamSide {
-  const frameWidthPx = side?.frameWidthPx ?? CAM_SIDE_DEFAULTS.frameWidthPx;
-  const frameHeightPx = side?.frameHeightPx ?? CAM_SIDE_DEFAULTS.frameHeightPx;
+  const s = scale > 0 ? scale : 1;
+  const baseFrameW = side?.frameWidthPx ?? CAM_SIDE_DEFAULTS.frameWidthPx;
+  const baseFrameH = side?.frameHeightPx ?? CAM_SIDE_DEFAULTS.frameHeightPx;
+  const baseWrapW = side?.wrapWidthPx ?? baseFrameW;
+  const baseWrapH = side?.wrapHeightPx ?? baseFrameH;
 
   return {
     frameSrc: side?.frameSrc || frameSrcFallback,
-    wrapWidthPx: side?.wrapWidthPx ?? frameWidthPx,
-    wrapHeightPx: side?.wrapHeightPx ?? frameHeightPx,
-    wrapLeftPx: side?.wrapLeftPx ?? CAM_SIDE_DEFAULTS.wrapLeftPx,
-    wrapTopPx: side?.wrapTopPx ?? CAM_SIDE_DEFAULTS.wrapTopPx,
-    frameWidthPx,
-    frameHeightPx,
-    frameLeftPx: side?.frameLeftPx ?? CAM_SIDE_DEFAULTS.frameLeftPx,
-    frameTopPx: side?.frameTopPx ?? CAM_SIDE_DEFAULTS.frameTopPx,
-    imageWidthPx: side?.imageWidthPx ?? CAM_SIDE_DEFAULTS.imageWidthPx,
-    imageHeightPx: side?.imageHeightPx ?? CAM_SIDE_DEFAULTS.imageHeightPx,
-    imageLeftPx: side?.imageLeftPx ?? CAM_SIDE_DEFAULTS.imageLeftPx,
-    imageTopPx: side?.imageTopPx ?? CAM_SIDE_DEFAULTS.imageTopPx,
+    wrapWidthPx: baseWrapW * s,
+    wrapHeightPx: baseWrapH * s,
+    wrapLeftPx: (side?.wrapLeftPx ?? CAM_SIDE_DEFAULTS.wrapLeftPx) * s,
+    wrapTopPx: (side?.wrapTopPx ?? CAM_SIDE_DEFAULTS.wrapTopPx) * s,
+    frameWidthPx: baseFrameW * s,
+    frameHeightPx: baseFrameH * s,
+    frameLeftPx: (side?.frameLeftPx ?? CAM_SIDE_DEFAULTS.frameLeftPx) * s,
+    frameTopPx: (side?.frameTopPx ?? CAM_SIDE_DEFAULTS.frameTopPx) * s,
+    imageWidthPx: (side?.imageWidthPx ?? CAM_SIDE_DEFAULTS.imageWidthPx) * s,
+    imageHeightPx:
+      (side?.imageHeightPx ?? CAM_SIDE_DEFAULTS.imageHeightPx) * s,
+    imageLeftPx: (side?.imageLeftPx ?? CAM_SIDE_DEFAULTS.imageLeftPx) * s,
+    imageTopPx: (side?.imageTopPx ?? CAM_SIDE_DEFAULTS.imageTopPx) * s,
   };
 }
 

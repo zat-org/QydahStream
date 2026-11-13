@@ -55,7 +55,9 @@ defineProps<{
 }
 
 .camPhoto {
-  @apply absolute object-cover object-center rounded-2xl;
+  @apply absolute object-cover object-center;
+  /* 1rem at design 1×; scales with --cam-scale on Cam Stage (OBS 2×) */
+  border-radius: calc(1rem * var(--cam-scale, 1));
   max-width: none;
   max-height: none;
 }

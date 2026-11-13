@@ -219,7 +219,10 @@
             <code class="text-emerald-300/90">?theme={{ activeThemeId }}</code>
             on Cam URLs. Layout is by <strong>screen corner</strong> (top
             left / top right / bottom left / bottom right) — same on every Cam
-            view; only the player photo rotates.
+            view; only the player photo rotates. Numbers below are
+            <strong>1080p design</strong> px; live Cam renders at
+            <strong>2× (3840×2160)</strong> for OBS — set Browser Source to
+            3840×2160 and downscale canvas to 1920×1080 (Lanczos).
           </p>
 
           <section

@@ -1,9 +1,6 @@
 <template>
-  <component
-    :is="camComponent"
-    id="camtest"
-    class="h-[1080px] w-[1920px] overflow-hidden"
-  />
+  <!-- Stage is 3840×2160 (2×); set OBS Browser Source to 3840×2160, canvas 1920×1080 -->
+  <component :is="camComponent" id="camtest" />
 </template>
 
 <script lang="ts" setup>
