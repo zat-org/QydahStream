@@ -1,5 +1,5 @@
 <template>
-  <div v-if="scoreCfg">
+  <div v-if="scoreCfg" class="scoreStage">
     <video
       ref="mediaElm"
       class="video"
@@ -8,6 +8,7 @@
       preload="auto"
       :height="scoreCfg.videoHeight"
       :width="scoreCfg.videoWidth"
+      :style="videoBoxStyle(scoreCfg)"
       :src="scoreCfg.video"
     />
 
@@ -87,6 +88,7 @@ import { themeFontCss } from "~/config/themes/fonts";
 import {
   pauseVideoOnly,
   playVideoFrom,
+  seekVideoTo,
   waitForVideoMediaTime,
 } from "~/utils/video-media-time";
 
@@ -148,6 +150,13 @@ const tweenedScores = reactive({
   team1: 0,
   team2: 0,
 });
+function videoBoxStyle(cfg: LandscapeScoreConfig) {
+  return {
+    width: `${cfg.videoWidth}px`,
+    height: `${cfg.videoHeight}px`,
+  };
+}
+
 function wrapStyle(team: LandscapeTeamLayout) {
   return {
     left: `${team.wrapLeftPx}px`,
@@ -303,6 +312,8 @@ const mainScoreMount = (score1: number, score2: number) => {
   const cfg = scoreCfg.value;
   const els = teamEls();
   if (!cfg || !els.length) return;
+  mountTimeline?.kill();
+  mountTimeline = null;
   mainTimeline?.kill();
   gsap.set(els, { opacity: 1 });
   mainTimeline = gsap.timeline();
@@ -338,10 +349,20 @@ async function applyScoreState(newState: string) {
   if (newState === "score.intro") {
     const video = mediaElm.value;
     if (!video) return;
-    await playVideoFrom(video, cfg.introStartSec, 1, {
+    const started = await playVideoFrom(video, cfg.introStartSec, 1, {
       isCancelled: () => generation !== applyGeneration,
     });
     if (generation !== applyGeneration) return;
+    // Play never started: first WebM frame is empty, so park on the hold frame
+    // instead of leaving the numbers over a blank video.
+    if (!started) {
+      await seekVideoTo(video, cfg.introEndSec);
+      if (generation !== applyGeneration) return;
+      pauseVideoOnly(video);
+      scoreMount(s1, s2);
+      sendNextOnceForState(newState);
+      return;
+    }
     scoreMount(s1, s2);
     const reached = await waitForVideoMediaTime(video, cfg.introEndSec, {
       isCancelled: () =>
@@ -356,6 +377,11 @@ async function applyScoreState(newState: string) {
   }
 
   if (newState === "score.main") {
+    const video = mediaElm.value;
+    if (video && Math.abs(video.currentTime - cfg.introEndSec) > 0.08) {
+      await seekVideoTo(video, cfg.introEndSec);
+      if (generation !== applyGeneration) return;
+    }
     pauseVideo();
     mainScoreMount(s1, s2);
   }
@@ -465,12 +491,18 @@ onBeforeUnmount(() => {
   @apply absolute text-[1.5rem] h-[40px] flex justify-center items-center top-1.5 overflow-hidden;
 }
 
+.scoreStage {
+  @apply relative isolate;
+}
+
 .teamWrap {
-  @apply text-[white] text-center absolute opacity-0;
+  @apply text-[white] text-center absolute opacity-0 z-[1];
 }
 
 .video {
-  @apply relative top-0 left-0 z-[-1];
+  @apply relative top-0 left-0 z-0 block;
+  max-width: none;
+  max-height: none;
 }
 
 .SponsorImage {
