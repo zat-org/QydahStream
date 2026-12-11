@@ -1,12 +1,29 @@
+/** Extra wall-clock time a video step gets before its watchdog gives up. */
+export const WATCHDOG_SLACK_MS = 1500;
+
+/** Wall-clock budget for playing fromSec → toSec at playbackRate, plus slack. */
+export function playbackBudgetMs(
+  fromSec: number,
+  toSec: number,
+  playbackRate = 1,
+): number {
+  const mediaSec = Math.max(0, toSec - fromSec);
+  return (mediaSec / Math.max(0.1, playbackRate)) * 1000 + WATCHDOG_SLACK_MS;
+}
+
 /**
  * Wait until video.currentTime reaches targetSec, then resolve.
  * Does not seek or pause — caller should pause() only (no currentTime write).
+ * With timeoutMs, resolves true anyway once it passes (after onTimeout),
+ * so a stalled video can't hold the flow.
  */
 export function waitForVideoMediaTime(
   video: HTMLVideoElement,
   targetSec: number,
   opts?: {
     isCancelled?: () => boolean;
+    timeoutMs?: number;
+    onTimeout?: () => void;
   },
 ): Promise<boolean> {
   const isCancelled = opts?.isCancelled ?? (() => false);
@@ -19,8 +36,20 @@ export function waitForVideoMediaTime(
     let settled = false;
     let rafId = 0;
     let rvfcId: number | null = null;
+    const timer =
+      opts?.timeoutMs != null
+        ? window.setTimeout(() => {
+            if (isCancelled()) {
+              finish(false);
+              return;
+            }
+            opts.onTimeout?.();
+            finish(true);
+          }, opts.timeoutMs)
+        : undefined;
 
     const cleanup = () => {
+      window.clearTimeout(timer);
       video.removeEventListener("timeupdate", onTime);
       video.removeEventListener("ended", onEnded);
       video.removeEventListener("pause", onPauseCheck);
@@ -182,6 +211,112 @@ export async function playVideoFrom(
     if (!isCancelled()) started = await startPlayback(video);
   }
   return started && !isCancelled();
+}
+
+/**
+ * Resolve true once a frame of this video has been presented,
+ * false if none arrived within timeoutMs.
+ */
+export function waitForPresentedFrame(
+  video: HTMLVideoElement,
+  timeoutMs = 1000,
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (presented: boolean) => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(timer);
+      video.removeEventListener("timeupdate", onTime);
+      resolve(presented);
+    };
+    const onTime = () => finish(true);
+    const timer = window.setTimeout(() => finish(false), timeoutMs);
+    const v = video as HTMLVideoElement & {
+      requestVideoFrameCallback?: (cb: () => void) => number;
+    };
+    if (typeof v.requestVideoFrameCallback === "function") {
+      v.requestVideoFrameCallback(() => finish(true));
+    } else {
+      video.addEventListener("timeupdate", onTime);
+    }
+  });
+}
+
+/** Resolve true once metadata is available, false on load error or timeout. */
+export function waitForVideoMetadata(
+  video: HTMLVideoElement,
+  timeoutMs = 10000,
+): Promise<boolean> {
+  if (video.readyState >= HTMLMediaElement.HAVE_METADATA) {
+    return Promise.resolve(true);
+  }
+  if (video.error) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      video.removeEventListener("loadedmetadata", onReady);
+      video.removeEventListener("canplay", onReady);
+      video.removeEventListener("error", onError);
+      resolve(ok);
+    };
+    const onReady = () => finish(true);
+    const onError = () => finish(false);
+    const timer = window.setTimeout(() => finish(false), timeoutMs);
+    video.addEventListener("loadedmetadata", onReady);
+    video.addEventListener("canplay", onReady);
+    video.addEventListener("error", onError);
+  });
+}
+
+export type VideoEndOutcome = "ended" | "timeout" | "cancelled";
+
+/** Wait for `ended`, or give up after timeoutMs so a stalled outro can't hold the flow. */
+export function waitForVideoEnd(
+  video: HTMLVideoElement,
+  opts: { timeoutMs: number; isCancelled?: () => boolean },
+): Promise<VideoEndOutcome> {
+  const isCancelled = opts.isCancelled ?? (() => false);
+  if (isCancelled()) return Promise.resolve("cancelled");
+  if (video.ended) return Promise.resolve("ended");
+
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (outcome: VideoEndOutcome) => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(timer);
+      video.removeEventListener("ended", onEnded);
+      resolve(isCancelled() ? "cancelled" : outcome);
+    };
+    const onEnded = () => finish("ended");
+    const timer = window.setTimeout(() => finish("timeout"), opts.timeoutMs);
+    video.addEventListener("ended", onEnded);
+  });
+}
+
+/** Media length in seconds, or fallbackSec while metadata is missing. */
+export function videoDurationSec(
+  video: HTMLVideoElement,
+  fallbackSec: number,
+): number {
+  return Number.isFinite(video.duration) && video.duration > 0
+    ? video.duration
+    : fallbackSec;
+}
+
+/** Park a hidden video on its start frame so the next intro plays without a seek. */
+export function rewindVideo(
+  video: HTMLVideoElement | null | undefined,
+  atSec = 0,
+) {
+  if (!video) return;
+  video.pause();
+  video.onended = null;
+  void seekVideoTo(video, atSec);
 }
 
 export function pauseVideoOnly(video: HTMLVideoElement | null | undefined) {

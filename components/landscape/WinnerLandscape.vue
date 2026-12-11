@@ -76,7 +76,7 @@
       preload="auto"
       :height="winnerCfg.videoHeight"
       :width="winnerCfg.videoWidth"
-      :src="winnerCfg.video"
+      :src="videoSrc"
     />
   </div>
 </template>
@@ -95,9 +95,17 @@ import type {
 import { themeFontCss } from "~/config/themes/fonts";
 import {
   pauseVideoOnly,
+  playbackBudgetMs,
   playVideoFrom,
+  rewindVideo,
+  seekVideoTo,
+  waitForPresentedFrame,
   waitForVideoMediaTime,
+  waitForVideoMetadata,
 } from "~/utils/video-media-time";
+import { useCachedVideoSrc } from "~/utils/video-preload";
+import { useVideoHealth } from "~/utils/video-health";
+import { useScreenHandoffMember } from "~/composables/useScreenHandoff";
 
 const props = withDefaults(
   defineProps<{
@@ -119,6 +127,10 @@ const { config: resolvedTheme } = useResolvedThemeConfig(themeId);
 const winnerCfg = computed<LandscapeWinnerConfig | null>(() => {
   return resolvedTheme.value?.landscape?.[props.game]?.winner ?? null;
 });
+
+const { src: videoSrc, whenReady: whenVideoSrcReady } = useCachedVideoSrc(
+  () => winnerCfg.value?.video,
+);
 
 const winnerFrameSrc = computed(() => {
   const cfg = winnerCfg.value;
@@ -202,31 +214,22 @@ async function waitForWinnerDom(tries = 40): Promise<boolean> {
   return !!(mediaElm.value && winnerComp.value && winnerData.value);
 }
 
-async function waitForVideoMetadata(
-  video: HTMLVideoElement,
-  timeoutMs = 10000,
-): Promise<void> {
-  if (video.readyState >= HTMLMediaElement.HAVE_METADATA) return;
-
-  await new Promise<void>((resolve) => {
-    let settled = false;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      video.removeEventListener("loadedmetadata", finish);
-      video.removeEventListener("canplay", finish);
-      resolve();
-    };
-    video.addEventListener("loadedmetadata", finish);
-    video.addEventListener("canplay", finish);
-    window.setTimeout(finish, timeoutMs);
-  });
-}
-
 const winnerStateKey = computed(() => {
   if (snapshot.value.matches("winner.intro")) return "winner.intro";
   if (snapshot.value.matches("winner.main")) return "winner.main";
   return null;
+});
+
+const { isVisible, markReady } = useScreenHandoffMember(
+  "winner",
+  computed(() => winnerStateKey.value != null),
+);
+
+const { report: reportVideo } = useVideoHealth({
+  screen: "winner",
+  video: mediaElm,
+  url: () => winnerCfg.value?.video,
+  state: () => winnerStateKey.value,
 });
 
 function sendOnce(stateKey: string, type: string, payload?: Record<string, unknown>) {
@@ -234,12 +237,6 @@ function sendOnce(stateKey: string, type: string, payload?: Record<string, unkno
   if (lastHandledSendState.value === key) return;
   gameService.send({ type, ...payload } as never);
   lastHandledSendState.value = key;
-}
-
-function playVideo(atSec: number, playbackRate = 1) {
-  const video = mediaElm.value;
-  if (!video) return;
-  void playVideoFrom(video, atSec, playbackRate);
 }
 
 function pauseVideo() {
@@ -290,21 +287,46 @@ async function applyWinnerState(newState: string) {
   if (generation !== applyGeneration) return;
   if (!domReady || !mediaElm.value) return;
 
-  await waitForVideoMetadata(mediaElm.value);
+  await whenVideoSrcReady();
   if (generation !== applyGeneration) return;
+  if (!mediaElm.value) return;
+
+  const hasMetadata = await waitForVideoMetadata(mediaElm.value);
+  if (generation !== applyGeneration) return;
+  if (!hasMetadata) reportVideo("metadata_timeout", { phase: newState });
 
   if (newState === "winner.intro") {
     const video = mediaElm.value;
     if (!video) return;
-    await playVideoFrom(video, cfg.introStartSec, 1, {
+    const started = await playVideoFrom(video, cfg.introStartSec, 1, {
       isCancelled: () => generation !== applyGeneration,
     });
     if (generation !== applyGeneration) return;
+    if (!started) {
+      // Park on the hold frame and keep the screen up for its usual intro length
+      reportVideo("play_failed", { phase: newState });
+      await seekVideoTo(video, cfg.introEndSec);
+      if (generation !== applyGeneration) return;
+      pauseVideoOnly(video);
+      markReady();
+      winnerMount();
+      await sleep((cfg.introEndSec - cfg.introStartSec) * 1000);
+      if (generation !== applyGeneration) return;
+      sendOnce(newState, "NEXT");
+      return;
+    }
+    void waitForPresentedFrame(video).then((presented) => {
+      if (generation !== applyGeneration) return;
+      markReady();
+      if (!presented) reportVideo("no_frames", { phase: newState });
+    });
     winnerMount();
     const reached = await waitForVideoMediaTime(video, cfg.introEndSec, {
       isCancelled: () =>
         generation !== applyGeneration ||
         currentWinnerState.value !== newState,
+      timeoutMs: playbackBudgetMs(cfg.introStartSec, cfg.introEndSec),
+      onTimeout: () => reportVideo("watchdog", { phase: newState }),
     });
     if (!reached) return;
     if (generation !== applyGeneration) return;
@@ -324,10 +346,43 @@ async function applyWinnerState(newState: string) {
   }
 }
 
+/** Left the winner state: stop the flow but keep the last frame on air for the handoff. */
+function deactivate() {
+  applyGeneration++;
+  currentWinnerState.value = null;
+  lastHandledSendState.value = null;
+}
+
+/** Hidden after handoff: undo the fade-out and park the video for the next intro. */
+function resetStage() {
+  mountTimeline?.kill();
+  unmountTimeline?.kill();
+  mountTimeline = null;
+  unmountTimeline = null;
+  const els = overlayEls();
+  if (els.length) {
+    gsap.killTweensOf(els);
+    gsap.set(els, { opacity: 0 });
+  }
+  if (winnerComp.value) {
+    gsap.killTweensOf(winnerComp.value);
+    gsap.set(winnerComp.value, { clearProps: "opacity" });
+  }
+  rewindVideo(mediaElm.value, winnerCfg.value?.introStartSec ?? 0);
+}
+
+watch(isVisible, (visible) => {
+  if (!visible) resetStage();
+});
+
 watch(
   [winnerStateKey, winnerCfg],
   ([newState], [oldState, oldCfg]) => {
-    if (!newState || !winnerCfg.value) return;
+    if (!newState) {
+      if (currentWinnerState.value) deactivate();
+      return;
+    }
+    if (!winnerCfg.value) return;
 
     const stateChanged = newState !== oldState;
     const cfgJustReady = !oldCfg && !!winnerCfg.value;

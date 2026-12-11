@@ -8,7 +8,7 @@
       preload="auto"
       :height="detailCfg.videoHeight"
       :width="detailCfg.videoWidth"
-      :src="detailCfg.video"
+      :src="videoSrc"
     />
 
     <div
@@ -87,9 +87,19 @@ import type {
 import { themeFontCss } from "~/config/themes/fonts";
 import {
   pauseVideoOnly,
+  playbackBudgetMs,
   playVideoFrom,
+  rewindVideo,
+  seekVideoTo,
+  videoDurationSec,
+  waitForPresentedFrame,
+  waitForVideoEnd,
   waitForVideoMediaTime,
+  waitForVideoMetadata,
 } from "~/utils/video-media-time";
+import { useCachedVideoSrc } from "~/utils/video-preload";
+import { useVideoHealth } from "~/utils/video-health";
+import { useScreenHandoffMember } from "~/composables/useScreenHandoff";
 
 const props = withDefaults(
   defineProps<{
@@ -112,6 +122,10 @@ const { config: resolvedTheme } = useResolvedThemeConfig(themeId);
 const detailCfg = computed<LandscapeDetailConfig | null>(() => {
   return resolvedTheme.value?.landscape?.[props.game]?.detail ?? null;
 });
+
+const { src: videoSrc, whenReady: whenVideoSrcReady } = useCachedVideoSrc(
+  () => detailCfg.value?.video,
+);
 
 const mediaElm = ref<HTMLVideoElement>();
 const team1wrapper = ref<HTMLElement | null>(null);
@@ -217,27 +231,6 @@ async function waitForDetailDom(tries = 40): Promise<boolean> {
   return !!(mediaElm.value && teamEls().length >= 2);
 }
 
-async function waitForVideoMetadata(
-  video: HTMLVideoElement,
-  timeoutMs = 10000,
-): Promise<void> {
-  if (video.readyState >= HTMLMediaElement.HAVE_METADATA) return;
-
-  await new Promise<void>((resolve) => {
-    let settled = false;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      video.removeEventListener("loadedmetadata", finish);
-      video.removeEventListener("canplay", finish);
-      resolve();
-    };
-    video.addEventListener("loadedmetadata", finish);
-    video.addEventListener("canplay", finish);
-    window.setTimeout(finish, timeoutMs);
-  });
-}
-
 const detailStateKey = computed(() => {
   if (snapshot.value.matches("detail.intro")) return "detail.intro";
   if (snapshot.value.matches("detail.main")) return "detail.main";
@@ -245,16 +238,22 @@ const detailStateKey = computed(() => {
   return null;
 });
 
+const { isVisible, markReady } = useScreenHandoffMember(
+  "detail",
+  computed(() => detailStateKey.value != null),
+);
+
+const { report: reportVideo } = useVideoHealth({
+  screen: "detail",
+  video: mediaElm,
+  url: () => detailCfg.value?.video,
+  state: () => detailStateKey.value,
+});
+
 function sendOnce(stateKey: string, type: "NEXT" | "TO_OUTRO" | "CHECK_END") {
   if (lastHandledSendState.value === `${stateKey}:${type}`) return;
   gameService.send({ type });
   lastHandledSendState.value = `${stateKey}:${type}`;
-}
-
-function playVideo(atSec: number, playbackRate = 1) {
-  const video = mediaElm.value;
-  if (!video) return;
-  void playVideoFrom(video, atSec, playbackRate);
 }
 
 function pauseVideo() {
@@ -306,21 +305,46 @@ async function applyDetailState(newState: string) {
   if (generation !== applyGeneration) return;
   if (!domReady || !mediaElm.value) return;
 
-  await waitForVideoMetadata(mediaElm.value);
+  await whenVideoSrcReady();
   if (generation !== applyGeneration) return;
+  if (!mediaElm.value) return;
+
+  const hasMetadata = await waitForVideoMetadata(mediaElm.value);
+  if (generation !== applyGeneration) return;
+  if (!hasMetadata) reportVideo("metadata_timeout", { phase: newState });
 
   if (newState === "detail.intro") {
     const video = mediaElm.value;
     if (!video) return;
-    await playVideoFrom(video, cfg.introStartSec, 1, {
+    const started = await playVideoFrom(video, cfg.introStartSec, 1, {
       isCancelled: () => generation !== applyGeneration,
     });
     if (generation !== applyGeneration) return;
+    if (!started) {
+      // Park on the hold frame and keep the screen up for its usual intro length
+      reportVideo("play_failed", { phase: newState });
+      await seekVideoTo(video, cfg.introEndSec);
+      if (generation !== applyGeneration) return;
+      pauseVideoOnly(video);
+      markReady();
+      detailMount();
+      await sleep((cfg.introEndSec - cfg.introStartSec) * 1000);
+      if (generation !== applyGeneration) return;
+      sendOnce(newState, "NEXT");
+      return;
+    }
+    void waitForPresentedFrame(video).then((presented) => {
+      if (generation !== applyGeneration) return;
+      markReady();
+      if (!presented) reportVideo("no_frames", { phase: newState });
+    });
     detailMount();
     const reached = await waitForVideoMediaTime(video, cfg.introEndSec, {
       isCancelled: () =>
         generation !== applyGeneration ||
         currentDetailState.value !== newState,
+      timeoutMs: playbackBudgetMs(cfg.introStartSec, cfg.introEndSec),
+      onTimeout: () => reportVideo("watchdog", { phase: newState }),
     });
     if (!reached) return;
     if (generation !== applyGeneration) return;
@@ -338,22 +362,71 @@ async function applyDetailState(newState: string) {
   }
 
   if (newState === "detail.outro") {
-    const video = mediaElm.value;
-    if (video) {
-      video.onended = () => {
-        if (currentDetailState.value !== newState) return;
-        sendOnce(newState, "CHECK_END");
-      };
-    }
-    playVideo(cfg.introEndSec, cfg.outroPlaybackRate);
     detailUnMount();
+    const video = mediaElm.value;
+    const isCancelled = () => generation !== applyGeneration;
+    if (!video) {
+      sendOnce(newState, "CHECK_END");
+      return;
+    }
+    const started = await playVideoFrom(
+      video,
+      cfg.introEndSec,
+      cfg.outroPlaybackRate,
+      { isCancelled },
+    );
+    if (isCancelled()) return;
+    if (!started) {
+      // Let the text fade out over the hold frame, then move on
+      reportVideo("play_failed", { phase: newState });
+      await sleep(cfg.unmountFadeSec * 1000);
+      if (isCancelled()) return;
+      sendOnce(newState, "CHECK_END");
+      return;
+    }
+    const outcome = await waitForVideoEnd(video, {
+      timeoutMs: playbackBudgetMs(
+        cfg.introEndSec,
+        videoDurationSec(video, cfg.introEndSec),
+        cfg.outroPlaybackRate,
+      ),
+      isCancelled,
+    });
+    if (outcome === "cancelled") return;
+    if (outcome === "timeout") reportVideo("watchdog", { phase: newState });
+    sendOnce(newState, "CHECK_END");
   }
 }
+
+/** Left the detail state: stop the flow but keep the last frame on air for the handoff. */
+function deactivate() {
+  applyGeneration++;
+  currentDetailState.value = null;
+  lastHandledSendState.value = null;
+}
+
+/** Hidden after handoff: clear overlays and park the video for the next intro. */
+function resetStage() {
+  mountTimeline?.kill();
+  unmountTimeline?.kill();
+  mountTimeline = null;
+  unmountTimeline = null;
+  hideTeams();
+  rewindVideo(mediaElm.value, detailCfg.value?.introStartSec ?? 0);
+}
+
+watch(isVisible, (visible) => {
+  if (!visible) resetStage();
+});
 
 watch(
   [detailStateKey, detailCfg],
   ([newState], [oldState, oldCfg]) => {
-    if (!newState || !detailCfg.value) return;
+    if (!newState) {
+      if (currentDetailState.value) deactivate();
+      return;
+    }
+    if (!detailCfg.value) return;
 
     const stateChanged = newState !== oldState;
     const cfgJustReady = !oldCfg && !!detailCfg.value;
@@ -379,9 +452,6 @@ onBeforeUnmount(() => {
   unmountTimeline?.kill();
   mountTimeline = null;
   unmountTimeline = null;
-  if (mediaElm.value) {
-    mediaElm.value.onended = null;
-  }
 });
 </script>
 

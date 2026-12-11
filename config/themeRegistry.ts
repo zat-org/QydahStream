@@ -29,6 +29,22 @@ export function resolveConfigDrivenScreen(opts: {
   return null;
 }
 
+const PERSISTENT_SCREENS = new Set<Component>([
+  ScoreLandscape,
+  DetailLandscape,
+  WinnerLandscape,
+]);
+
+/**
+ * Shells that stay mounted between screens (their <video> stays loaded and
+ * decoded) and report when their first frame is on air.
+ */
+export function isPersistentScreen(
+  component: Component | null | undefined,
+): boolean {
+  return !!component && PERSISTENT_SCREENS.has(component);
+}
+
 export function hasLandscapeScoreConfig(
   theme: ThemeId | string,
   game: GameType,

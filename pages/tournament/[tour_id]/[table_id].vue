@@ -8,37 +8,12 @@
       :orientation="orientation"
     />
 
-    <div v-show="snapshot.matches('score')">
-      <component
-        :is="scoreComponent"
-        v-if="snapshot.matches('score') && game && scoreComponent"
-      />
-    </div>
-
-    <div v-show="snapshot.matches('detail')">
-      <component
-        :is="detailComponent"
-        v-if="snapshot.matches('detail') && game && detailComponent"
-      />
-    </div>
-
-    <div v-show="snapshot.matches('statics')">
-      <transition name="fade" mode="out-in">
-        <component
-          :is="staticsComponent"
-          v-if="snapshot.matches('statics') && game && staticsComponent"
-        />
-      </transition>
-    </div>
-
-    <div v-show="snapshot.matches('winner')">
-      <transition name="fade" mode="out-in">
-        <component
-          :is="winnerComponent"
-          v-if="snapshot.matches('winner') && game && winnerComponent"
-        />
-      </transition>
-    </div>
+    <ScreenStage
+      :score="scoreComponent"
+      :detail="detailComponent"
+      :statics="staticsComponent"
+      :winner="winnerComponent"
+    />
   </template>
 </template>
 
@@ -58,6 +33,7 @@ import WinnerQydhaPortrait from "../../../components/winner/Qydha/baloot/portrai
 import StaticsZat from "../../../components/Statics/Zat/baloot/landscape.vue";
 import StaticsQydha from "../../../components/Statics/Qydha/baloot/portrait.vue";
 import LayoutFallback from "../../../components/LayoutFallback.vue";
+import ScreenStage from "../../../components/ScreenStage.vue";
 import { resolveConfigDrivenScreen } from "~/config/themeRegistry";
 
 const route = useRoute();
@@ -70,7 +46,7 @@ const { theme, orientation, themeQuery, themeQueryNeedsNormalize } =
 
 const gamestore = useMyBalootGameStore();
 const { gameService, syncBoardForCurrentRoute } = gamestore;
-const { snapshot, game } = storeToRefs(gamestore);
+const { snapshot } = storeToRefs(gamestore);
 
 const scoreComponent = computed(() => {
   const fromConfig = resolveConfigDrivenScreen({

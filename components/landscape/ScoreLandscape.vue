@@ -9,7 +9,7 @@
       :height="scoreCfg.videoHeight"
       :width="scoreCfg.videoWidth"
       :style="videoBoxStyle(scoreCfg)"
-      :src="scoreCfg.video"
+      :src="videoSrc"
     />
 
     <div
@@ -87,10 +87,19 @@ import type {
 import { themeFontCss } from "~/config/themes/fonts";
 import {
   pauseVideoOnly,
+  playbackBudgetMs,
   playVideoFrom,
+  rewindVideo,
   seekVideoTo,
+  videoDurationSec,
+  waitForPresentedFrame,
+  waitForVideoEnd,
   waitForVideoMediaTime,
+  waitForVideoMetadata,
 } from "~/utils/video-media-time";
+import { useCachedVideoSrc } from "~/utils/video-preload";
+import { useVideoHealth } from "~/utils/video-health";
+import { useScreenHandoffMember } from "~/composables/useScreenHandoff";
 
 const props = withDefaults(
   defineProps<{
@@ -100,6 +109,7 @@ const props = withDefaults(
 );
 
 const { theme } = useRouteTheme("zat");
+const { sleep } = useSleep();
 
 const store = useMyBalootGameStore();
 const {
@@ -119,6 +129,10 @@ const { config: resolvedTheme } = useResolvedThemeConfig(themeId);
 const scoreCfg = computed<LandscapeScoreConfig | null>(() => {
   return resolvedTheme.value?.landscape?.[props.game]?.score ?? null;
 });
+
+const { src: videoSrc, whenReady: whenVideoSrcReady } = useCachedVideoSrc(
+  () => scoreCfg.value?.video,
+);
 
 const mediaElm = ref<HTMLVideoElement>();
 const team1wrapper = ref<HTMLElement | null>(null);
@@ -226,28 +240,6 @@ async function waitForScoreDom(tries = 40): Promise<boolean> {
   return !!(mediaElm.value && teamEls().length >= 2);
 }
 
-/** Seek only sticks after metadata — don't start intro clock before this. */
-async function waitForVideoMetadata(
-  video: HTMLVideoElement,
-  timeoutMs = 10000,
-): Promise<void> {
-  if (video.readyState >= HTMLMediaElement.HAVE_METADATA) return;
-
-  await new Promise<void>((resolve) => {
-    let settled = false;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      video.removeEventListener("loadedmetadata", finish);
-      video.removeEventListener("canplay", finish);
-      resolve();
-    };
-    video.addEventListener("loadedmetadata", finish);
-    video.addEventListener("canplay", finish);
-    window.setTimeout(finish, timeoutMs);
-  });
-}
-
 const scoreStateKey = computed(() => {
   if (snapshot.value.matches("score.intro")) return "score.intro";
   if (snapshot.value.matches("score.main")) return "score.main";
@@ -255,17 +247,23 @@ const scoreStateKey = computed(() => {
   return null;
 });
 
+const { isVisible, markReady } = useScreenHandoffMember(
+  "score",
+  computed(() => scoreStateKey.value != null),
+);
+
+const { report: reportVideo } = useVideoHealth({
+  screen: "score",
+  video: mediaElm,
+  url: () => scoreCfg.value?.video,
+  state: () => scoreStateKey.value,
+});
+
 const sendNextOnceForState = (stateKey: string) => {
   if (lastHandledSendState.value === stateKey) return;
   gameService.send({ type: "NEXT" });
   lastHandledSendState.value = stateKey;
 };
-
-function playVideo(atSec: number, playbackRate = 1) {
-  const video = mediaElm.value;
-  if (!video) return;
-  void playVideoFrom(video, atSec, playbackRate);
-}
 
 function pauseVideo() {
   pauseVideoOnly(mediaElm.value);
@@ -339,9 +337,14 @@ async function applyScoreState(newState: string) {
   if (generation !== applyGeneration) return;
   if (!domReady || !mediaElm.value) return;
 
-  // Seek/play need metadata; start intro clock only after this
-  await waitForVideoMetadata(mediaElm.value);
+  await whenVideoSrcReady();
   if (generation !== applyGeneration) return;
+  if (!mediaElm.value) return;
+
+  // Seek/play need metadata; start intro clock only after this
+  const hasMetadata = await waitForVideoMetadata(mediaElm.value);
+  if (generation !== applyGeneration) return;
+  if (!hasMetadata) reportVideo("metadata_timeout", { phase: newState });
 
   const s1 = last_sakka.value?.usSakkaScore ?? 0;
   const s2 = last_sakka.value?.themSakkaScore ?? 0;
@@ -356,18 +359,27 @@ async function applyScoreState(newState: string) {
     // Play never started: first WebM frame is empty, so park on the hold frame
     // instead of leaving the numbers over a blank video.
     if (!started) {
+      reportVideo("play_failed", { phase: newState });
       await seekVideoTo(video, cfg.introEndSec);
       if (generation !== applyGeneration) return;
       pauseVideoOnly(video);
+      markReady();
       scoreMount(s1, s2);
       sendNextOnceForState(newState);
       return;
     }
+    void waitForPresentedFrame(video).then((presented) => {
+      if (generation !== applyGeneration) return;
+      markReady();
+      if (!presented) reportVideo("no_frames", { phase: newState });
+    });
     scoreMount(s1, s2);
     const reached = await waitForVideoMediaTime(video, cfg.introEndSec, {
       isCancelled: () =>
         generation !== applyGeneration ||
         currentScoreState.value !== newState,
+      timeoutMs: playbackBudgetMs(cfg.introStartSec, cfg.introEndSec),
+      onTimeout: () => reportVideo("watchdog", { phase: newState }),
     });
     if (!reached) return;
     if (generation !== applyGeneration) return;
@@ -387,22 +399,76 @@ async function applyScoreState(newState: string) {
   }
 
   if (newState === "score.outro") {
-    const video = mediaElm.value;
-    if (video) {
-      video.onended = () => {
-        if (currentScoreState.value !== newState) return;
-        sendNextOnceForState(newState);
-      };
-    }
-    playVideo(cfg.introEndSec, cfg.outroPlaybackRate);
     scoreUnMount();
+    const video = mediaElm.value;
+    const isCancelled = () => generation !== applyGeneration;
+    if (!video) {
+      sendNextOnceForState(newState);
+      return;
+    }
+    const started = await playVideoFrom(
+      video,
+      cfg.introEndSec,
+      cfg.outroPlaybackRate,
+      { isCancelled },
+    );
+    if (isCancelled()) return;
+    if (!started) {
+      // Let the text fade out over the hold frame, then move on
+      reportVideo("play_failed", { phase: newState });
+      await sleep(cfg.unmountFadeSec * 1000);
+      if (isCancelled()) return;
+      sendNextOnceForState(newState);
+      return;
+    }
+    const outcome = await waitForVideoEnd(video, {
+      timeoutMs: playbackBudgetMs(
+        cfg.introEndSec,
+        videoDurationSec(video, cfg.introEndSec),
+        cfg.outroPlaybackRate,
+      ),
+      isCancelled,
+    });
+    if (outcome === "cancelled") return;
+    if (outcome === "timeout") reportVideo("watchdog", { phase: newState });
+    sendNextOnceForState(newState);
   }
 }
+
+/** Left the score state: stop the flow but keep the last frame on air for the handoff. */
+function deactivate() {
+  applyGeneration++;
+  currentScoreState.value = null;
+  lastHandledSendState.value = null;
+}
+
+/** Hidden after handoff: clear overlays and park the video for the next intro. */
+function resetStage() {
+  mountTimeline?.kill();
+  unmountTimeline?.kill();
+  mainTimeline?.kill();
+  mountTimeline = null;
+  unmountTimeline = null;
+  mainTimeline = null;
+  hideTeams();
+  gsap.killTweensOf(tweenedScores);
+  tweenedScores.team1 = 0;
+  tweenedScores.team2 = 0;
+  rewindVideo(mediaElm.value, scoreCfg.value?.introStartSec ?? 0);
+}
+
+watch(isVisible, (visible) => {
+  if (!visible) resetStage();
+});
 
 watch(
   [scoreStateKey, scoreCfg],
   ([newState], [oldState, oldCfg]) => {
-    if (!newState || !scoreCfg.value) return;
+    if (!newState) {
+      if (currentScoreState.value) deactivate();
+      return;
+    }
+    if (!scoreCfg.value) return;
 
     const stateChanged = newState !== oldState;
     const cfgJustReady = !oldCfg && !!scoreCfg.value;
@@ -466,9 +532,6 @@ onBeforeUnmount(() => {
   mountTimeline = null;
   unmountTimeline = null;
   mainTimeline = null;
-  if (mediaElm.value) {
-    mediaElm.value.onended = null;
-  }
 });
 </script>
 

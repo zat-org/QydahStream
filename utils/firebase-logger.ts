@@ -12,7 +12,8 @@ export type LogEventType =
   | "names"
   | "game_event"
   | "error"
-  | "route";
+  | "route"
+  | "video";
 
 export type LogGame = "baloot" | "hand" | "unknown";
 
@@ -292,6 +293,7 @@ function leanPayload(
   if (payload.parseError !== undefined) keep.parseError = payload.parseError;
   if (payload.error !== undefined) keep.error = payload.error;
   if (payload.hasData !== undefined) keep.hasData = payload.hasData;
+  if (payload.video !== undefined) keep.video = payload.video;
   // Tiny score preview for glance (not full game) — baloot + hand shapes
   const after = (payload.wsGame ?? payload.gameAfter ?? payload.newGame) as
     | Record<string, unknown>

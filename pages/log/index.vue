@@ -81,6 +81,7 @@
             <option value="score">score</option>
             <option value="names">names</option>
             <option value="game_event">game_event</option>
+            <option value="video">video</option>
           </select>
           <label class="flex items-center gap-1.5 text-[11px] text-zinc-400">
             day
@@ -946,6 +947,7 @@ function typeBadge(type: LogEventType | string) {
   if (type === "score") return "bg-sky-950 text-sky-300";
   if (type === "error") return "bg-red-950 text-red-300";
   if (type === "names") return "bg-fuchsia-950 text-fuchsia-300";
+  if (type === "video") return "bg-orange-950 text-orange-300";
   if (type === "connect" || type === "reconnect" || type === "join") {
     return "bg-lime-950 text-lime-300";
   }
